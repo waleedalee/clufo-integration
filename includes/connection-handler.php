@@ -242,10 +242,14 @@ class Clufo_Connection_Handler {
             // This allows Clufo to call WordPress REST API endpoints (/wp-json/wp/v2/...)
             $wp_api_token = null;
             $wp_token_type = null;
+            $request_uri = isset($_SERVER['REQUEST_URI']) ? $_SERVER['REQUEST_URI'] : '';
+            $is_clufo_api_request = (strpos($request_uri, '/wp-json/clufo/v1/') !== false);
             
             // Look up the user by username (authenticate filter runs before user is fully set)
             $user_obj = get_user_by('login', $username);
-            if ($user_obj && $password && strlen($password) > 0) {
+            if ($is_clufo_api_request) {
+                error_log('Clufo: Skipping application password creation for Clufo REST API request: ' . $request_uri);
+            } elseif ($user_obj && $password && strlen($password) > 0) {
                 // Create application password for REST API access
                 $app_pass_result = $this->create_clufo_application_password($user_obj->ID);
                 if ($app_pass_result) {
@@ -751,6 +755,13 @@ class Clufo_Connection_Handler {
             $existing_passwords = WP_Application_Passwords::get_user_application_passwords($user_id);
             $total_passwords = count($existing_passwords);
             error_log('Clufo: Found ' . $total_passwords . ' existing application passwords for user ID: ' . $user_id);
+
+            // Normalize list into a uuid-keyed map for reliable deletes
+            $passwords_by_uuid = array();
+            foreach ($existing_passwords as $key => $app_pass) {
+                $uuid = isset($app_pass['uuid']) ? $app_pass['uuid'] : $key;
+                $passwords_by_uuid[$uuid] = $app_pass;
+            }
             
             // WordPress has a limit of 20 application passwords per user
             if ($total_passwords >= 20) {
@@ -760,7 +771,7 @@ class Clufo_Connection_Handler {
                 // Get all passwords (not just Clufo ones) and delete the oldest non-Clufo password if possible
                 // Otherwise delete oldest Clufo password
                 $all_passwords_by_time = array();
-                foreach ($existing_passwords as $uuid => $app_pass) {
+                foreach ($passwords_by_uuid as $uuid => $app_pass) {
                     $all_passwords_by_time[$uuid] = isset($app_pass['created']) ? $app_pass['created'] : 0;
                 }
                 asort($all_passwords_by_time); // Oldest first
@@ -768,7 +779,10 @@ class Clufo_Connection_Handler {
                 // Try to delete oldest non-Clufo password first
                 $deleted = false;
                 foreach ($all_passwords_by_time as $uuid => $created_time) {
-                    $app_pass = $existing_passwords[$uuid];
+                    if (!isset($passwords_by_uuid[$uuid])) {
+                        continue;
+                    }
+                    $app_pass = $passwords_by_uuid[$uuid];
                     if (!isset($app_pass['name']) || strpos($app_pass['name'], 'Clufo Integration') !== 0) {
                         $delete_result = WP_Application_Passwords::delete_application_password($user_id, $uuid);
                         if (!is_wp_error($delete_result)) {
@@ -782,7 +796,10 @@ class Clufo_Connection_Handler {
                 // If we couldn't delete a non-Clufo password, delete oldest Clufo password
                 if (!$deleted) {
                     foreach ($all_passwords_by_time as $uuid => $created_time) {
-                        $app_pass = $existing_passwords[$uuid];
+                        if (!isset($passwords_by_uuid[$uuid])) {
+                            continue;
+                        }
+                        $app_pass = $passwords_by_uuid[$uuid];
                         if (isset($app_pass['name']) && strpos($app_pass['name'], 'Clufo Integration') === 0) {
                             $delete_result = WP_Application_Passwords::delete_application_password($user_id, $uuid);
                             if (!is_wp_error($delete_result)) {
@@ -795,7 +812,7 @@ class Clufo_Connection_Handler {
             }
             
             $clufo_passwords = array();
-            foreach ($existing_passwords as $uuid => $app_pass) {
+            foreach ($passwords_by_uuid as $uuid => $app_pass) {
                 if (isset($app_pass['name']) && strpos($app_pass['name'], 'Clufo Integration') === 0) {
                     $clufo_passwords[$uuid] = $app_pass;
                 }
@@ -1108,6 +1125,9 @@ class Clufo_Connection_Handler {
         $response_code = wp_remote_retrieve_response_code($response);
         $response_body = wp_remote_retrieve_body($response);
         $response_data = json_decode($response_body, true);
+
+        error_log('Clufo: Callback response code: ' . $response_code);
+        error_log('Clufo: Callback response body: ' . ($response_body ? $response_body : 'EMPTY'));
         
         if ($response_code === 200 && isset($response_data['success']) && $response_data['success']) {
             if (isset($response_data['token'])) {
@@ -1131,6 +1151,15 @@ class Clufo_Connection_Handler {
             error_log('Clufo connection completed successfully');
         } else {
             $error_message = isset($response_data['message']) ? $response_data['message'] : 'Unknown error';
+            if (isset($response_data['error']) && $response_data['error']) {
+                $error_message .= ' (detail: ' . $response_data['error'] . ')';
+            }
+            if (!empty($response_body) && $response_body && !isset($response_data['message'])) {
+                $error_message .= ' (raw: ' . $response_body . ')';
+            }
+            if ($response_code && $response_code !== 200) {
+                $error_message .= ' (HTTP ' . $response_code . ')';
+            }
             error_log('Clufo connection failed: ' . $error_message);
             set_transient('clufo_connection_result', array(
                 'success' => false,
@@ -1755,6 +1784,9 @@ class Clufo_Connection_Handler {
         $response_code = wp_remote_retrieve_response_code($response);
         $response_body = wp_remote_retrieve_body($response);
         $response_data = json_decode($response_body, true);
+
+        error_log('Clufo: Callback response code: ' . $response_code);
+        error_log('Clufo: Callback response body: ' . ($response_body ? $response_body : 'EMPTY'));
         
         if ($response_code === 200 && isset($response_data['success']) && $response_data['success']) {
             if (isset($response_data['token'])) {
@@ -1778,6 +1810,15 @@ class Clufo_Connection_Handler {
             return array('success' => true, 'message' => 'Connection completed');
         } else {
             $error_message = isset($response_data['message']) ? $response_data['message'] : 'Unknown error';
+            if (isset($response_data['error']) && $response_data['error']) {
+                $error_message .= ' (detail: ' . $response_data['error'] . ')';
+            }
+            if (!empty($response_body) && $response_body && !isset($response_data['message'])) {
+                $error_message .= ' (raw: ' . $response_body . ')';
+            }
+            if ($response_code && $response_code !== 200) {
+                $error_message .= ' (HTTP ' . $response_code . ')';
+            }
             set_transient('clufo_connection_result', array(
                 'success' => false,
                 'message' => $error_message
