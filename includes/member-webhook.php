@@ -14,7 +14,7 @@ class Clufo_Member_Webhook {
     const SUREFORMS_ROUTE_FRAGMENT = '/sureforms/v1/submit-form';
     const DEDUPE_TTL_SECONDS = 60;
     const FILE_FIELD_KEY = 'srfm-upload-7942e9b2-lbl-UmVpc2VwYXNzLCBJRCAoVm9yZGVyc2VpdGUpKFLDvGNrc2VpdGUpLCBBdXNsw6RuZGVyYXVzd2Vpcw-upload';
-    const FILE_FORM_FIELD = 'imageUrl';
+    const FILE_FORM_FIELD = 'image';
 
     public function __construct() {
         add_filter('rest_pre_dispatch', array($this, 'handle_submission'), 10, 3);
@@ -37,6 +37,14 @@ class Clufo_Member_Webhook {
 
         error_log('🔥 SureForms submission intercepted: ' . $route);
         error_log('📩 Raw SureForms submission: ' . print_r($data, true));
+        $file_param_keys = is_array($request->get_file_params()) ? implode(', ', array_keys($request->get_file_params())) : 'none';
+        $files_keys = is_array($_FILES) ? implode(', ', array_keys($_FILES)) : 'none';
+        error_log('ℹ️ Clufo Member Webhook: file_params keys: ' . $file_param_keys . ' | $_FILES keys: ' . $files_keys);
+        foreach ($data as $key => $value) {
+            if (is_array($value)) {
+                error_log('ℹ️ Clufo Member Webhook: submission field ' . $key . ' is array with keys: ' . implode(', ', array_keys($value)));
+            }
+        }
 
         $email = $data['srfm-email-0d526878-lbl-RW1haWw-email'] ?? '';
         if (!$email) {
@@ -118,11 +126,31 @@ class Clufo_Member_Webhook {
         );
 
         $file = $this->get_uploaded_file($request);
+        if (!$file) {
+            $file = $this->normalize_submission_file($data);
+            if ($file) {
+                error_log('ℹ️ Clufo Member Webhook: Using file from submission body');
+            }
+        }
+        if (!$file) {
+            error_log('⚠️ Clufo Member Webhook: No upload file found after normalization');
+        } else {
+            error_log('✅ Clufo Member Webhook: Upload ready name=' . ($file['name'] ?? '') . ' type=' . ($file['type'] ?? '') . ' size=' . ($file['size'] ?? ''));
+        }
         if ($file) {
-            $body = $this->build_multipart_body($payload, $file);
+            $multipart = $this->build_multipart_body($payload, $file);
+            if ($multipart && !empty($multipart['body']) && !empty($multipart['boundary'])) {
+                $headers['Content-Type'] = 'multipart/form-data; boundary=' . $multipart['boundary'];
+                $body = $multipart['body'];
+            } else {
+                error_log('⚠️ Clufo Member Webhook: Failed to build multipart body, sending JSON');
+                $headers['Content-Type'] = 'application/json';
+                $body = wp_json_encode($payload);
+            }
         } else {
             $headers['Content-Type'] = 'application/json';
             $body = wp_json_encode($payload);
+            error_log('⚠️ Clufo Member Webhook: Sending JSON payload without file');
         }
 
         $response = wp_remote_post($endpoint, array(
@@ -157,7 +185,27 @@ class Clufo_Member_Webhook {
             }
         }
 
-        error_log('⚠️ Clufo Member Webhook: No upload file found for key ' . self::FILE_FIELD_KEY);
+        // Fallback: take the first available file field if the key changes
+        if (!empty($file_params) && is_array($file_params)) {
+            foreach ($file_params as $key => $file) {
+                $normalized = $this->normalize_file_array($file);
+                if ($normalized) {
+                    error_log('ℹ️ Clufo Member Webhook: Using fallback file key ' . $key);
+                    return $normalized;
+                }
+            }
+        }
+
+        if (!empty($_FILES) && is_array($_FILES)) {
+            foreach ($_FILES as $key => $file) {
+                $normalized = $this->normalize_file_array($file);
+                if ($normalized) {
+                    error_log('ℹ️ Clufo Member Webhook: Using fallback $_FILES key ' . $key);
+                    return $normalized;
+                }
+            }
+        }
+
         return null;
     }
 
@@ -193,25 +241,88 @@ class Clufo_Member_Webhook {
         return $file;
     }
 
+    private function normalize_submission_file($data) {
+        if (empty($data) || !is_array($data)) {
+            return null;
+        }
+
+        // SureForms file fields often look like:
+        // [some-key] => [name => /tmp/php..., mime => image/png, postname => original.png]
+        foreach ($data as $key => $value) {
+            if (!is_array($value)) {
+                continue;
+            }
+
+            if (empty($value['name'])) {
+                continue;
+            }
+
+            $tmp_name = $value['name'];
+            if (!$tmp_name) {
+                error_log('⚠️ Clufo Member Webhook: Empty tmp file path for field ' . $key);
+                continue;
+            }
+
+            $exists = file_exists($tmp_name);
+            error_log('ℹ️ Clufo Member Webhook: tmp file ' . $tmp_name . ' exists=' . ($exists ? 'yes' : 'no'));
+            if (!$exists) {
+                if (!empty($value['postname']) || !empty($value['mime'])) {
+                    error_log('ℹ️ Clufo Member Webhook: Field has metadata but file missing (postname=' . ($value['postname'] ?? '') . ', mime=' . ($value['mime'] ?? '') . ')');
+                }
+                continue;
+            }
+
+            error_log('ℹ️ Clufo Member Webhook: Found file in submission field ' . $key);
+
+            return array(
+                'name' => $value['postname'] ?? basename($tmp_name),
+                'type' => $value['mime'] ?? '',
+                'tmp_name' => $tmp_name,
+                'error' => UPLOAD_ERR_OK,
+                'size' => filesize($tmp_name) ?: 0,
+            );
+        }
+
+        return null;
+    }
+
     private function build_multipart_body($payload, $file) {
-        $form_fields = array();
+        $file_contents = @file_get_contents($file['tmp_name']);
+        if ($file_contents === false) {
+            error_log('⚠️ Clufo Member Webhook: Unable to read upload tmp file for multipart');
+            return null;
+        }
+
+        $boundary = 'clufo_' . md5(uniqid((string) time(), true));
+        $eol = "\r\n";
+        $body = '';
+
         foreach ($payload as $key => $value) {
             if (is_bool($value)) {
-                $form_fields[$key] = $value ? '1' : '0';
+                $value = $value ? '1' : '0';
             } elseif (is_array($value)) {
-                $form_fields[$key] = wp_json_encode($value);
+                $value = wp_json_encode($value);
             } else {
-                $form_fields[$key] = (string) $value;
+                $value = (string) $value;
             }
+
+            $body .= '--' . $boundary . $eol;
+            $body .= 'Content-Disposition: form-data; name="' . $key . '"' . $eol . $eol;
+            $body .= $value . $eol;
         }
 
-        if (function_exists('curl_file_create')) {
-            $form_fields[self::FILE_FORM_FIELD] = curl_file_create($file['tmp_name'], $file['type'], $file['name']);
-        } else {
-            $form_fields[self::FILE_FORM_FIELD] = '@' . $file['tmp_name'];
-        }
+        $filename = $file['name'] ?? 'upload';
+        $mime_type = $file['type'] ?? 'application/octet-stream';
+        $body .= '--' . $boundary . $eol;
+        $body .= 'Content-Disposition: form-data; name="' . self::FILE_FORM_FIELD . '"; filename="' . $filename . '"' . $eol;
+        $body .= 'Content-Type: ' . $mime_type . $eol . $eol;
+        $body .= $file_contents . $eol;
+        $body .= '--' . $boundary . '--' . $eol;
 
-        return $form_fields;
+        return array(
+            'body' => $body,
+            'boundary' => $boundary
+        );
     }
 }
 

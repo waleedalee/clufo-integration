@@ -107,6 +107,30 @@ class Clufo_Integration {
     }
     
     public function deactivate() {
+        $token = get_option('clufo_token', '');
+        $api_url = get_option('clufo_api_url', '');
+        $connected = get_option('clufo_connected', false);
+
+        if (!empty($token) && !empty($api_url) && $connected) {
+            $endpoint = rtrim($api_url, '/') . '/api/club/wordpress/disconnect';
+            $response = wp_remote_post($endpoint, array(
+                'headers' => array(
+                    'Authorization' => 'Bearer ' . $token,
+                    'Content-Type' => 'application/json',
+                ),
+                'body' => wp_json_encode(array()),
+                'timeout' => 15,
+            ));
+
+            if (is_wp_error($response)) {
+                error_log('Clufo Integration: Failed to notify backend on deactivation - ' . $response->get_error_message());
+            } else {
+                error_log('Clufo Integration: Backend disconnect response ' . wp_remote_retrieve_response_code($response));
+            }
+        } else {
+            error_log('Clufo Integration: Deactivation skip backend disconnect (missing token/api_url or not connected)');
+        }
+
         // Clear all Clufo options when plugin is deactivated
         delete_option('clufo_token');
         delete_option('clufo_connected');
