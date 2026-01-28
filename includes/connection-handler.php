@@ -1316,8 +1316,43 @@ class Clufo_Connection_Handler {
             'permission_callback' => array($this, 'verify_store_token_permission'),
             'args' => array()
         ));
+
+        // Public status endpoint so Clufo backend can see if this WordPress
+        // site is already connected to any club
+        register_rest_route('clufo/v1', '/status', array(
+            'methods'  => 'GET',
+            'callback' => array($this, 'handle_status'),
+            'permission_callback' => '__return_true',
+        ));
         
-        error_log('Clufo: REST API routes registered - delete-token and generate-wp-token endpoints available');
+        error_log('Clufo: REST API routes registered - delete-token, status and generate-wp-token endpoints available');
+    }
+
+    /**
+     * Public status endpoint
+     * Returns whether this WordPress site is connected to a Clufo club
+     */
+    public function handle_status( $request ) {
+        $token     = get_option( 'clufo_token', '' );
+        $api_url   = get_option( 'clufo_api_url', '' );
+        $connected = get_option( 'clufo_connected', false );
+
+        $is_connected = ! empty( $token ) && ! empty( $api_url ) && $connected;
+
+        // Optional: club name, if stored as option (otherwise null)
+        $club_name = get_option( 'clufo_club_name', '' );
+        if ( $club_name === '' ) {
+            $club_name = null;
+        }
+
+        return new WP_REST_Response(
+            array(
+                'is_connected' => (bool) $is_connected,
+                'club_url'     => $is_connected ? $api_url : null,
+                'club_name'    => $is_connected ? $club_name : null,
+            ),
+            200
+        );
     }
     
     /**
