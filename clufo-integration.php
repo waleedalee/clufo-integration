@@ -25,6 +25,8 @@ define('CLUFO_PLUGIN_BASENAME', plugin_basename(__FILE__));
 // Include required files
 require_once CLUFO_PLUGIN_DIR . 'includes/connection-handler.php';
 require_once CLUFO_PLUGIN_DIR . 'includes/member-webhook.php';
+require_once CLUFO_PLUGIN_DIR . 'includes/my-calendar-rest.php';
+require_once CLUFO_PLUGIN_DIR . 'includes/wp-v2-proxy.php';
 
 // Include settings page if it exists (optional)
 // Check for both possible file names
